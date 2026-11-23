@@ -6,7 +6,19 @@
     [c -> assign -> c].
 
     [StaleRegister]: [child c(.i(a), .o(y))] with a child whose output is
-    its register, [o = r] and [r <= i]. *)
+    its register, [o = r] and [r <= i].
+
+    Main results, all closed under the global context:
+    - [Feedback.no_process_ranking], [Feedback.signal_ranking]: no process
+      ranking exists, but a signal ranking does.
+    - [Feedback.source_state]: the source semantics settles.
+    - [Feedback.input_slot_diverges]: no input time slot of the standard
+      model ever finishes. [Feedback.conclusion_false]: hence the conclusion
+      of [executable_clock_equiv] fails.
+    - [StaleRegister.every_run_stale]: every input-then-clock run of the
+      standard model ends with [y = 0], while the source's next state has
+      [y = 1]. [StaleRegister.conclusion_false]: the conclusion of
+      [executable_clock_equiv] fails for every [flops1]. *)
 
 Require Import Coq.Lists.List Coq.Arith.PeanoNat.
 Import ListNotations.
@@ -57,6 +69,64 @@ Module Common.
 
   Lemma present_str: forall k (u: State), hfind [HEltVid k] u <> None -> HMapStrEmpty u.
   Proof. intros k [] H; simpl in *; tauto. Qed.
+
+  (** A time slot preserves any invariant that every event step preserves,
+      that survives moving the NBA region into the active region, and that
+      gives [Q] once both regions are empty. *)
+  Lemma events_preserve: forall ds fs ms procs (P: State -> Region -> Region -> Prop),
+    (forall s a n s' a' n', ExecEvent ds fs ms procs s a n s' a' n' -> P s a n -> P s' a' n') ->
+    forall s a n s' a' n', ExecEvents ds fs ms procs s a n s' a' n' -> P s a n -> P s' a' n'.
+  Proof. intros ds fs ms procs P Hstep; induction 1; eauto. Qed.
+
+  Lemma slot_invariant: forall ds fs ms procs (P: State -> Region -> Region -> Prop) (Q: State -> Prop),
+    (forall s a n s' a' n', ExecEvent ds fs ms procs s a n s' a' n' -> P s a n -> P s' a' n') ->
+    (forall s nbas, P s (nilR procs) nbas -> P s nbas (nilR procs)) ->
+    (forall s, P s (nilR procs) (nilR procs) -> Q s) ->
+    forall s act nba t, ExecTimeSlot ds fs ms procs s act nba t -> P s act nba -> Q t.
+  Proof.
+    intros ds fs ms procs P Q Hstep Hmove Hdone; induction 1; intros Hp.
+    - exact (Hdone _ Hp).
+    - apply IHExecTimeSlot. eapply events_preserve; eassumption.
+    - apply IHExecTimeSlot, Hmove, Hp.
+  Qed.
+
+  Lemma region_split2: forall (x0 x1: option Event) r1 e r2,
+    r1 ++ e :: r2 = [x0; x1] ->
+    (r1 = [] /\ e = x0 /\ r2 = [x1]) \/ (r1 = [x0] /\ e = x1 /\ r2 = []).
+  Proof.
+    intros x0 x1 r1 e r2 Heq.
+    destruct r1 as [|y0 [|y1 r1]]; inversion Heq; subst; auto.
+    destruct r1; discriminate.
+  Qed.
+
+  Lemma set_bits1: forall (str: list (vid_t * hmap)) k b, haccessV str k <> None ->
+    haccessV (hbinUStr1 hupds str [(k, HMapBits b)]) k = Some (HMapBits b).
+  Proof.
+    induction str as [|[k' v] str IH]; intros k b Hs; [exfalso; apply Hs; reflexivity|].
+    cbn in *.
+    lazymatch type of Hs with context [if ?c then _ else _] => destruct c eqn:Hk end.
+    - apply vid_eqb_eq in Hk; subst. rewrite !vid_eqb_refl; cbn; destruct v; reflexivity.
+    - apply IH, Hs.
+  Qed.
+
+  Lemma hfind_set_bits: forall (s: State) k b, hfind [HEltVid k] s <> None ->
+    hfind [HEltVid k] (hupds s (HMapStr [(k, HMapBits b)])) = Some (HMapBits b).
+  Proof.
+    intros [|b0|a0|str] k b Hs; try (exfalso; apply Hs; reflexivity).
+    cbn [hfind hmove haccessO hupds] in *.
+    unfold hbinUStr; rewrite haccessV_app.
+    destruct (haccessV str k) eqn:Hstr; [|exfalso; apply Hs; reflexivity].
+    rewrite set_bits1 by (rewrite Hstr; discriminate); reflexivity.
+  Qed.
+
+  (** [hfind] on a two-step path only depends on the first step. *)
+  Lemma hfind_path2: forall (s t: State) k e, hfind [HEltVid k] s = hfind [HEltVid k] t ->
+    hfind [HEltVid k; e] s = hfind [HEltVid k; e] t.
+  Proof.
+    intros s t k e H; cbn [hfind] in *. revert H.
+    lazymatch goal with |- _ -> match ?a with _ => _ end = match ?b with _ => _ end =>
+      destruct a, b end; intros H; first [discriminate H|reflexivity|(injection H as ->; reflexivity)].
+  Qed.
 End Common.
 
 Module Feedback.
@@ -544,5 +614,252 @@ Module StaleRegister.
     intros [flops1 Hiff].
     apply (@final_not_source ins flops1), Hiff.
     exists mid; split; [exact input_slot|exact clock_slot].
+  Qed.
+
+  (** ** Every run ends stale *)
+
+  Definition evT: Event := EventEval true (proc_pos pI) (proc_evu pI).
+  Definition evN: Event := EventEval false (proc_pos pI) (proc_evu pI).
+  Definition yzero: State := HMapStr [(1%nat, zero)].
+  Definition R0: State := HMapStr [(20%nat, zero)].
+
+  Ltac split_finds :=
+    repeat match goal with |- context [hfind ?p ?x] => destruct (hfind p x) eqn:? end.
+
+  (** With the register at 0, the instance's active output is [y := 0]. *)
+  Lemma inst_active: forall s uacts unbas,
+    hfind [HEltVid 13%nat] s = Some R0 ->
+    execEvalEvent ds fs ms s (proc_pos pI) (proc_evu pI) = Sret (uacts, unbas) -> uacts = yzero.
+  Proof.
+    intros s uacts unbas Hr Hev. cbn in Hev.
+    unfold trsVModuleInsMTrs, trsVModuleInsMTrsInputs, trsVModuleInsMTrsInput,
+      trsVModuleInsMTrsOutputs, trsVModuleInsMTrsOutput, evalExpr, wfind, declfind,
+      lvposfind, ctxfind in Hev; cbn in Hev.
+    cbn [hfind hmove] in Hr. revert Hev Hr.
+    repeat match goal with |- context [haccessO ?h ?k] => destruct (haccessO h k) eqn:? end;
+      intros Hev Hr; try discriminate Hr; inversion Hr; subst;
+      cbn in Hev; inversion Hev; reflexivity.
+  Qed.
+
+  (** The instance's NBA output only touches its own state key. *)
+  Definition NoKey (u: State): Prop :=
+    HMapStrEmpty u /\ hfind [HEltVid 0%nat] u = None /\ hfind [HEltVid 1%nat] u = None.
+
+  Lemma inst_nba: forall s uacts unbas,
+    execEvalEvent ds fs ms s (proc_pos pI) (proc_evu pI) = Sret (uacts, unbas) -> NoKey unbas.
+  Proof.
+    intros s uacts unbas Hev. cbn in Hev.
+    unfold trsVModuleInsMTrs, trsVModuleInsMTrsInputs, trsVModuleInsMTrsInput,
+      trsVModuleInsMTrsOutputs, trsVModuleInsMTrsOutput, evalExpr, wfind, declfind,
+      lvposfind, ctxfind in Hev; cbn in Hev.
+    revert Hev.
+    repeat match goal with |- context [haccessO ?h ?k] => destruct (haccessO h k) eqn:? end.
+    all: intros Hev; cbn in Hev; revert Hev.
+    all: repeat match goal with |- context [haccessO ?h ?k] => destruct (haccessO h k) eqn:? end.
+    all: intros Hev; cbn in Hev; try discriminate Hev.
+    all: inversion Hev; subst; unfold NoKey; split; [exact I|split; reflexivity].
+  Qed.
+
+  Lemma gen_p0: forall ev o, genStep ev getProcInputClk o = o.
+  Proof. intros [] o; reflexivity. Qed.
+
+  Lemma gen_clk: forall o, genStep EventClkPosedge pI o = Some evN.
+  Proof. reflexivity. Qed.
+
+  Lemma gen_quiet: forall u o, hfind [HEltVid 0%nat] u = None -> genStep (EventUpd u) pI o = o.
+  Proof.
+    intros u o Hu; unfold genStep, genEvalEvent; cbn [pI proc_trig trig_stv TrigStvClk existsb orb].
+    revert Hu; split_finds; intros Hu; [discriminate Hu|reflexivity].
+  Qed.
+
+  (*** The input slot keeps [y = 0] and the register at 0. *)
+
+  Definition B0 (o: option Event): Prop := o = None \/ o = Some (EventUpd (HMapStr ins)).
+  Definition B1 (o: option Event): Prop := o = None \/ o = Some evT \/ o = Some (EventUpd yzero).
+
+  Definition IInv (s: State) (act nba: Region): Prop :=
+    nba = [None; None] /\ hfind [HEltVid 1%nat] s = Some zero /\
+    hfind [HEltVid 13%nat] s = Some R0 /\
+    exists x0 x1, act = [x0; x1] /\ B0 x0 /\ B1 x1.
+
+  Lemma input_step: forall s a n s' a' n',
+    ExecEvent ds fs ms ps s a n s' a' n' -> IInv s a n -> IInv s' a' n'.
+  Proof.
+    intros s act nba s' act' nba' Hstep [Hn [Hy [Hr [x0 [x1 [Ha [H0 H1]]]]]]].
+    subst act nba. rewrite procs_shape in Hstep. inversion Hstep; subst.
+    - match goal with H: GenEvalEvents _ procs1 _ _ |- _ => apply gen_eq in H as [Hl1 ->] end.
+      match goal with H: GenEvalEvents _ procs2 _ _ |- _ => apply gen_eq in H as [Hl2 ->] end.
+      match goal with H: _ = procs1 ++ _ :: procs2 |- _ => rename H into Hps end.
+      match goal with H: _ ++ Some _ :: _ = [_; _] |- _ => rename H into Hreg end.
+      destruct (@region_split2 _ _ _ _ _ Hreg) as [[-> [<- ->]]|[-> [<- ->]]].
+      + (* the input update wakes the instance *)
+        destruct procs1; cbn in Hl1; try discriminate Hl1. inversion Hps; subst.
+        destruct H0 as [H0|H0]; inversion H0; subst ev. cbn [map combine fst snd app eventUpdate].
+        split; [reflexivity|].
+        split; [rewrite hfind_hupds_absent by reflexivity; exact Hy|].
+        split; [rewrite hfind_hupds_absent by reflexivity; exact Hr|].
+        do 2 eexists; split; [reflexivity|]. split; [left; reflexivity|].
+        right; left; reflexivity.
+      + (* the instance's output [y := 0] wakes nobody *)
+        destruct procs1 as [|q0 [|q1 procs1]]; cbn in Hl1; try discriminate Hl1.
+        inversion Hps; subst.
+        destruct H1 as [H1|[H1|H1]]; inversion H1; subst ev; [contradiction|].
+        cbn [map combine fst snd app eventUpdate]. rewrite gen_p0.
+        split; [reflexivity|].
+        split; [apply hfind_set_bits; congruence|].
+        split; [rewrite hfind_hupds_absent by reflexivity; exact Hr|].
+        do 2 eexists; split; [reflexivity|]. split; [exact H0|left; reflexivity].
+    - match goal with H: execEvalEvent _ _ _ _ _ _ = _ |- _ => rename H into Hev end.
+      match goal with H: ExecEventRegion _ _ _ _ |- _ => rename H into Hreg0 end.
+      inversion Hreg0 as [region region1 ev region2 Hreg nregion nev Hnr]; subst.
+      symmetry in Hreg.
+      destruct (@region_split2 _ _ _ _ _ Hreg) as [[-> [Hx ->]]|[-> [Hx ->]]]; subst.
+      + destruct H0 as [H0|H0]; discriminate.
+      + destruct H1 as [H1|[H1|H1]]; try discriminate. inversion H1; subst.
+        pose proof (@inst_active _ _ _ Hr Hev) as ->.
+        split; [reflexivity|]. split; [exact Hy|]. split; [exact Hr|].
+        do 2 eexists; split; [reflexivity|]. split; [exact H0|right; right; reflexivity].
+    - match goal with H: ExecEventRegion (Some _) _ _ _ |- _ => rename H into Hreg0 end.
+      inversion Hreg0 as [region region1 ev region2 Hreg nregion nev Hnr]; subst.
+      symmetry in Hreg.
+      destruct (@region_split2 _ _ _ _ _ Hreg) as [[-> [Hx ->]]|[-> [Hx ->]]]; subst.
+      + destruct H0 as [H0|H0]; discriminate.
+      + destruct H1 as [H1|[H1|H1]]; discriminate.
+  Qed.
+
+  Lemma input_slot_result: forall mid',
+    ExecTimeSlot ds fs ms ps st0 (inputsR ps ins) (nilR ps) mid' ->
+    hfind [HEltVid 1%nat] mid' = Some zero /\ hfind [HEltVid 13%nat] mid' = Some R0.
+  Proof.
+    intros mid' Hslot.
+    refine (@slot_invariant ds fs ms ps IInv
+      (fun m => hfind [HEltVid 1%nat] m = Some zero /\ hfind [HEltVid 13%nat] m = Some R0)
+      _ _ _ _ _ _ _ Hslot _).
+    - exact input_step.
+    - intros s nbas [Hn [Hy [Hr _]]]; subst nbas.
+      split; [reflexivity|]. split; [exact Hy|]. split; [exact Hr|].
+      exists None, None; split; [reflexivity|]. split; left; reflexivity.
+    - intros s [_ [Hy [Hr _]]]; split; assumption.
+    - split; [reflexivity|]. split; [reflexivity|]. split; [reflexivity|].
+      exists (Some (EventUpd (HMapStr ins))), None; split; [reflexivity|].
+      split; [right; reflexivity|left; reflexivity].
+  Qed.
+
+  (*** The clock slot never writes [y]. *)
+
+  Definition A0 (o: option Event): Prop := o = None \/ o = Some EventClkPosedge.
+  Definition A1 (o: option Event): Prop :=
+    o = None \/ o = Some evN \/ exists u, o = Some (EventUpd u) /\ NoKey u.
+  Definition N1 (o: option Event): Prop := o = None \/ exists u, o = Some (EventUpd u) /\ NoKey u.
+
+  Definition CInv (s: State) (act nba: Region): Prop :=
+    hfind [HEltVid 1%nat] s = Some zero /\
+    exists x0 x1 n1, act = [x0; x1] /\ nba = [None; n1] /\ A0 x0 /\ A1 x1 /\ N1 n1.
+
+  Lemma clock_step: forall s a n s' a' n',
+    ExecEvent ds fs ms ps s a n s' a' n' -> CInv s a n -> CInv s' a' n'.
+  Proof.
+    intros s act nba s' act' nba' Hstep [Hy [x0 [x1 [n1 [Ha [Hn [H0 [H1 Hn1]]]]]]]].
+    subst act nba. rewrite procs_shape in Hstep. inversion Hstep; subst.
+    - match goal with H: GenEvalEvents _ procs1 _ _ |- _ => apply gen_eq in H as [Hl1 ->] end.
+      match goal with H: GenEvalEvents _ procs2 _ _ |- _ => apply gen_eq in H as [Hl2 ->] end.
+      match goal with H: _ = procs1 ++ _ :: procs2 |- _ => rename H into Hps end.
+      match goal with H: _ ++ Some _ :: _ = [_; _] |- _ => rename H into Hreg end.
+      destruct (@region_split2 _ _ _ _ _ Hreg) as [[-> [<- ->]]|[-> [<- ->]]].
+      + (* the posedge schedules the instance's NBA evaluation *)
+        destruct procs1; cbn in Hl1; try discriminate Hl1. inversion Hps; subst.
+        destruct H0 as [H0|H0]; inversion H0; subst ev. cbn [map combine fst snd app eventUpdate].
+        rewrite gen_clk. split; [exact Hy|].
+        do 3 eexists; split; [reflexivity|]. split; [reflexivity|].
+        split; [left; reflexivity|]. split; [right; left; reflexivity|exact Hn1].
+      + (* the instance's state update leaves [y] alone and wakes nobody *)
+        destruct procs1 as [|q0 [|q1 procs1]]; cbn in Hl1; try discriminate Hl1.
+        inversion Hps; subst.
+        destruct H1 as [H1|[H1|[u [Hu [Hs [Hk0 Hk1]]]]]]; try discriminate;
+          [inversion H1; subst ev; contradiction|inversion Hu; subst ev].
+        cbn [map combine fst snd app eventUpdate]. rewrite gen_p0.
+        split; [rewrite hfind_hupds_absent by assumption; exact Hy|].
+        do 3 eexists; split; [reflexivity|]. split; [reflexivity|].
+        split; [exact H0|]. split; [left; reflexivity|exact Hn1].
+    - (* no active evaluation is ever scheduled *)
+      match goal with H: ExecEventRegion (Some _) _ _ _ |- _ => rename H into Hreg0 end.
+      inversion Hreg0 as [region region1 ev region2 Hreg nregion nev Hnr]; subst.
+      symmetry in Hreg.
+      destruct (@region_split2 _ _ _ _ _ Hreg) as [[-> [Hx ->]]|[-> [Hx ->]]]; subst.
+      + destruct H0 as [H0|H0]; discriminate.
+      + destruct H1 as [H1|[H1|[? [H1 _]]]]; discriminate.
+    - (* the NBA evaluation puts the state update in the instance's slot *)
+      match goal with H: execEvalEvent _ _ _ _ _ _ = _ |- _ => rename H into Hev end.
+      match goal with H: NbaSameSlot _ _ _ _ _ _ |- _ => rename H into Hsame end.
+      destruct Hsame as [act1 [act2 [nba1 [nba2 [old [Hlen [Hact [Hact' [Hnba Hnba']]]]]]]]].
+      symmetry in Hact. subst act' nba'.
+      destruct (@region_split2 _ _ _ _ _ Hact) as [[-> [Hx ->]]|[-> [Hx ->]]]; subst.
+      + destruct H0 as [H0|H0]; discriminate.
+      + destruct H1 as [H1|[H1|[? [H1 _]]]]; try discriminate. inversion H1; subst.
+        symmetry in Hnba.
+        destruct (@region_split2 _ _ _ _ _ Hnba) as [[-> [Hx ->]]|[-> [Hx ->]]];
+          cbn in Hlen; try discriminate Hlen; subst.
+        split; [exact Hy|].
+        do 3 eexists; split; [reflexivity|]. split; [reflexivity|].
+        split; [exact H0|]. split; [left; reflexivity|].
+        right; eexists; split; [reflexivity|exact (@inst_nba _ _ _ Hev)].
+  Qed.
+
+  Lemma clock_slot_result: forall s t, hfind [HEltVid 1%nat] s = Some zero ->
+    ExecTimeSlot ds fs ms ps s (clkR ps) (nilR ps) t -> hfind [HEltVid 1%nat] t = Some zero.
+  Proof.
+    intros s t Hy Hslot.
+    refine (@slot_invariant ds fs ms ps CInv (fun m => hfind [HEltVid 1%nat] m = Some zero)
+      _ _ _ _ _ _ _ Hslot _).
+    - exact clock_step.
+    - intros s' nbas [Hy' [x0 [x1 [n1 [Ha [Hn [_ [_ Hn1]]]]]]]]; subst nbas.
+      split; [exact Hy'|]. exists None, n1, None.
+      split; [reflexivity|]. split; [reflexivity|]. split; [left; reflexivity|].
+      split; [|left; reflexivity].
+      destruct Hn1 as [->|[u [-> Hu]]]; [left; reflexivity|right; right; eexists; split; [reflexivity|exact Hu]].
+    - intros s' [Hy' _]; exact Hy'.
+    - split; [exact Hy|]. exists (Some EventClkPosedge), None, None.
+      split; [reflexivity|]. split; [reflexivity|].
+      split; [right; reflexivity|]. split; left; reflexivity.
+  Qed.
+
+  (** The source's next state: registers [r = 1], hence [y = 1]. *)
+  Definition flops1: list InitState := [[(13%nat, HMapStr [(20%nat, one)])]].
+  Definition src1: State :=
+    HMapStr [(0%nat, one); (13%nat, HMapStr [(20%nat, one)]); (1%nat, one)].
+
+  Lemma next_flops: ExecutableTrsF ds fs ms circuit ins flops0 flops1.
+  Proof.
+    exists st0, upd; split; [|reflexivity].
+    apply (proj1 (flat_module_lfp ds fs ms circuit circuit_flat _ _ _)).
+    apply (proj2 (flat_module_rep ds fs ms circuit circuit_flat _ _ _)).
+    exists 1%nat; split; reflexivity.
+  Qed.
+
+  Lemma src1_state: ExecutableStateOf ds fs ms circuit ins flops1 src1.
+  Proof.
+    exists upd.
+    apply (proj1 (flat_module_lfp ds fs ms circuit circuit_flat _ _ _)).
+    apply (proj2 (flat_module_rep ds fs ms circuit circuit_flat _ _ _)).
+    exists 1%nat; split; reflexivity.
+  Qed.
+
+  (** Every run of the input slot followed by the clock slot ends with
+      [y = 0]. The source's next state, like Verilator, has [y = 1]. *)
+  Theorem every_run_stale: forall mid' t,
+    ExecTimeSlot ds fs ms ps st0 (inputsR ps ins) (nilR ps) mid' ->
+    ExecTimeSlot ds fs ms ps mid' (clkR ps) (nilR ps) t ->
+    hfind [HEltVid 1%nat] t = Some zero /\
+    forall src, ExecutableStateOf ds fs ms circuit ins flops1 src ->
+      hfind [HEltVid 1%nat] src = Some one.
+  Proof.
+    intros mid' t Hin Hclk.
+    split.
+    - destruct (input_slot_result Hin) as [Hy _].
+      exact (clock_slot_result Hy Hclk).
+    - intros src Hsrc.
+      apply (executable_state_iff ds fs ms circuit circuit_flat) in Hsrc.
+      pose proof (proj1 (executable_state_iff ds fs ms circuit circuit_flat _ _ _) src1_state) as H1.
+      pose proof (StateOf_det Hsrc H1) as ->; reflexivity.
   Qed.
 End StaleRegister.

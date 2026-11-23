@@ -47,10 +47,12 @@ multiple clocks, and deriving child contracts from ~MTrsOf~ (see
   only its state update. Nothing re-evaluates the instance afterwards, so
   an output that reads the child's register keeps its old value. The
   source semantics recomputes it.
-  - ~Sig/Prototype.v~: ~StaleRegister.conclusion_false~. For ~o = r~,
-    ~r <= i~, the standard run ends with ~y = 0~ and ~r = 1~. No source
-    state has that shape, so the conclusion of ~executable_clock_equiv~
-    fails for every ~flops1~.
+  - ~Sig/Prototype.v~: ~StaleRegister.every_run_stale~. For ~o = r~,
+    ~r <= i~, every run of the input slot and the clock slot ends with
+    ~y = 0~, while the source's next state has ~y = 1~.
+    ~StaleRegister.conclusion_false~: one such run ends with ~r = 1~,
+    ~y = 0~. No source state has that shape, so the conclusion of
+    ~executable_clock_equiv~ fails for every ~flops1~.
   - Adding ~iid~ to the instance's sensitivity does *not* fix this.
     ~ExecEventUpdClk~ never wakes the process in whose slot the update
     sits, and ~NbaSameSlot~ puts the state update in the instance's own
@@ -192,8 +194,8 @@ modeling decision for the user to approve.
 - Standard side fails twice:
   - feedback: no input time slot finishes
     (~Feedback.input_slot_diverges~);
-  - stateful child: the clock slot leaves a stale output
-    (~StaleRegister.conclusion_false~).
+  - stateful child: every clock slot leaves a stale output
+    (~StaleRegister.every_run_stale~, ~conclusion_false~).
 - *Exit criterion not met.* Under the current ~Standard.v~ the
   equivalence is false for the target designs. M2–M7 are blocked on
   decision 2.

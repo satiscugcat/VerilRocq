@@ -53,14 +53,15 @@ endmodule
 The Coq child has no ~clk~ port, because the model treats every
 instance as clocked.
 
-- *Coq model:* from ~a=1, r=0, y=0~, a run of the input slot followed
-  by the clock slot ends with ~r=1~ but ~y=0~
-  (~StaleRegister.input_slot~, ~clock_slot~). No source state has that
-  shape, so the conclusion of ~executable_clock_equiv~ fails for every
-  ~flops1~ (~StaleRegister.conclusion_false~). The cause: at the posedge
-  the instance's outputs are discarded and only its state update is
-  scheduled. Nothing re-evaluates the instance afterwards. This is one
-  constructed run; that /every/ run ends stale is not yet proved.
+- *Coq model:* from ~a=1, r=0, y=0~, /every/ run of the input slot
+  followed by the clock slot ends with ~y=0~, while the source
+  semantics' next state has ~y=1~ (~StaleRegister.every_run_stale~).
+  One such run ends with ~r=1~, ~y=0~ (~input_slot~, ~clock_slot~); no
+  source state has that shape, so the conclusion of
+  ~executable_clock_equiv~ fails for every ~flops1~
+  (~StaleRegister.conclusion_false~). The cause: at the posedge the
+  instance's outputs are discarded and only its state update is
+  scheduled. Nothing re-evaluates the instance afterwards.
 - *Verilator, RTL and gates:* ~y~ shows the new register value right
   after the edge.
   #+begin_example
@@ -82,8 +83,8 @@ Warning: found logic loop in module loop:
 #+end_example
 
 * Summary
-| design   | Coq standard model       | Verilator (RTL, gates) | Yosys      |
-|----------+--------------------------+------------------------+------------|
-| feedback | never settles            | settles, ~y = a~       | no loop    |
-| stale    | ~y~ stale after the edge | ~y~ = new register     | no loop    |
-| loop     | —                        | does not converge      | logic loop |
+| design   | Coq standard model                  | Verilator (RTL, gates) | Yosys      |
+|----------+-------------------------------------+------------------------+------------|
+| feedback | never settles                       | settles, ~y = a~       | no loop    |
+| stale    | ~y~ stale after the edge, every run | ~y~ = new register     | no loop    |
+| loop     | —                                   | does not converge      | logic loop |
