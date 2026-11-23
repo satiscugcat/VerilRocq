@@ -2,7 +2,8 @@
 
 Two small designs on which the standard model in
 `src/Lang/Equiv/Standard.v` disagrees with simulation and synthesis.
-Each design mirrors a Coq example in `src/Lang/Equiv/Sig/Prototype.v`.
+Each design mirrors a Coq example in `src/Lang/Equiv/Sig/Prototype.v`
+(logical path `Pfv.Lang.Equiv.Sig.Prototype`).
 A third design is a control: a genuine combinational loop.
 
 Run with `./run.sh`. It needs Verilator ≥ 5 and Yosys; tested with
@@ -28,9 +29,17 @@ The signal graph `a -> u -> w -> y` is acyclic. The process graph
 (instance `c` ↔ `assign`) is cyclic.
 
 - **Coq model:** no input time slot finishes, from any state, for any
-  input (`Feedback.input_slot_diverges`). Every update wakes the
-  sensitive processes even if no value changed, so `c` and `assign`
-  wake each other forever.
+  input. Every update wakes the sensitive processes even if no value
+  changed, so `c` and `assign` wake each other forever.
+  [`Feedback.input_slot_diverges`](../../src/Lang/Equiv/Sig/Prototype.v#L447):
+  ```coq
+  Theorem input_slot_diverges: forall st0 ins1 t,
+    hfind [HEltVid 0%nat] st0 <> None -> hfind [HEltVid 0%nat] (HMapStr ins1) <> None ->
+    ~ ExecTimeSlot ds fs ms ps st0 (inputsR ps ins1) (nilR ps) t.
+  ```
+  Key `0` is `a`, and `ps` are the processes of `feedback`. Hence the
+  conclusion of `executable_clock_equiv` fails here:
+  [`Feedback.conclusion_false`](../../src/Lang/Equiv/Sig/Prototype.v#L462).
 - **Verilator, RTL and gates:** each input slot settles after one value
   change per signal, with no `UNOPTFLAT` warning.
   ```
@@ -60,13 +69,24 @@ instance as clocked.
 
 - **Coq model:** from `a=1, r=0, y=0`, *every* run of the input slot
   followed by the clock slot ends with `y=0`, while the source
-  semantics' next state has `y=1` (`StaleRegister.every_run_stale`).
-  One such run ends with `r=1`, `y=0` (`input_slot`, `clock_slot`); no
-  source state has that shape, so the conclusion of
-  `executable_clock_equiv` fails for every `flops1`
-  (`StaleRegister.conclusion_false`). The cause: at the posedge the
-  instance's outputs are discarded and only its state update is
-  scheduled. Nothing re-evaluates the instance afterwards.
+  semantics' next state has `y=1`.
+  [`StaleRegister.every_run_stale`](../../src/Lang/Equiv/Sig/Prototype.v#L849):
+  ```coq
+  Theorem every_run_stale: forall mid' t,
+    ExecTimeSlot ds fs ms ps st0 (inputsR ps ins) (nilR ps) mid' ->
+    ExecTimeSlot ds fs ms ps mid' (clkR ps) (nilR ps) t ->
+    hfind [HEltVid 1%nat] t = Some zero /\
+    forall src, ExecutableStateOf ds fs ms circuit ins flops1 src ->
+      hfind [HEltVid 1%nat] src = Some one.
+  ```
+  Key `1` is `y`; `st0` is `a=1, r=0, y=0`; `flops1` is `r=1`, the
+  source semantics' next register state. One such run ends with `r=1`,
+  `y=0` ([`input_slot`](../../src/Lang/Equiv/Sig/Prototype.v#L553), [`clock_slot`](../../src/Lang/Equiv/Sig/Prototype.v#L568)). No source
+  state has that shape, so the conclusion of `executable_clock_equiv`
+  fails for every `flops1`
+  ([`StaleRegister.conclusion_false`](../../src/Lang/Equiv/Sig/Prototype.v#L608)). The cause: at the
+  posedge the instance's outputs are discarded and only its state
+  update is scheduled. Nothing re-evaluates the instance afterwards.
 - **Verilator, RTL and gates:** `y` shows the new register value right
   after the edge.
   ```
