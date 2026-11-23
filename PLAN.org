@@ -1,0 +1,273 @@
+#+TITLE: Plan: signal-level acyclicity for always_ff / assign / instance modules
+#+STARTUP: content
+* Goal
+Prove an executable-vs-standard clock equivalence (like
+~executable_clock_equiv~) for modules built only from
+- ~always_ff~ blocks,
+- single-identifier continuous assignments,
+- module instances,
+
+where the acyclicity hypothesis concerns the *signal* graph, not the
+process graph. Designs that Anvil compiles to have combinational paths
+that go through instances. Their signal graph is acyclic, but no
+process ranking exists for them.
+
+Out of scope for now: ~always_comb~, parameters, generate blocks,
+multiple clocks, and deriving child contracts from ~MTrsOf~ (see
+/Deriving the contract from MTrsOf/ below).
+
+* Findings this plan rests on
+** Verified in Coq
+- The original theorem (commit ~92be115~, ~StfStd.stf_std_equiv~) was
+  vacuous. Two of its hypotheses hold for no module:
+  - ~ProcsOk~ requires ~ProcWfExecSucc~ of ~getProcInputClk~, which
+    always returns ~Sret ([], [])~.
+  - ~StdOk~'s ~ExecTimeSlotProg~ quantifies over arbitrary region pairs.
+    No ~ExecTimeSlot~ constructor applies when both regions are
+    nonempty.
+  - ~Counterexamples.v~: ~input_clk_not_succ~, ~orig_prog_false~.
+- The repaired ~ModuleWf~ cannot be built for a module with one instance
+  of a child that has a connected input. ~module_processes~ demands
+  ~ProcSourceWf~, but ~trsVModuleInsMTrsInputs~ skips missing inputs
+  (~~>~ fallback), so the instance succeeds with inputs absent.
+  - ~Counterexamples.v~: ~InstanceOnly.no_module_wf~.
+- *The standard model diverges on every process-level cycle.*
+  ~ExecEventUpdClk~ wakes every sensitive process on every update,
+  whether or not a value changed. IEEE 1800 §4.3 makes an update event a
+  /change/ of value. With ~c -> u -> assign -> w -> c~, an event is
+  always pending, so no input time slot finishes. This holds from any
+  state and for any input.
+  - ~Sig/Prototype.v~: ~Feedback.input_slot_diverges~,
+    ~Feedback.conclusion_false~.
+  - Consequence: the process ranking is not only a workaround for
+    ~always_comb~. Under the current ~Standard.v~ it is /necessary/:
+    without it the standard side has no runs at all.
+- *Stale outputs of stateful instances.* At a posedge,
+  ~ExecEventEvalNBA~ discards the instance's active outputs and schedules
+  only its state update. Nothing re-evaluates the instance afterwards, so
+  an output that reads the child's register keeps its old value. The
+  source semantics recomputes it.
+  - ~Sig/Prototype.v~: ~StaleRegister.conclusion_false~. For ~o = r~,
+    ~r <= i~, the standard run ends with ~y = 0~ and ~r = 1~. No source
+    state has that shape, so the conclusion of ~executable_clock_equiv~
+    fails for every ~flops1~.
+  - Adding ~iid~ to the instance's sensitivity does *not* fix this.
+    ~ExecEventUpdClk~ never wakes the process in whose slot the update
+    sits, and ~NbaSameSlot~ puts the state update in the instance's own
+    slot.
+- *Real tools disagree with the model on both designs.* In Verilator
+  (RTL and gate level), both settle and ~y~ is correct. Yosys finds no
+  logic loop in either. A genuine loop, the control, fails in both
+  tools, which is what the model does on the feedback design. See
+  ~mwe/divergence/~ (~run.sh~, ~README.org~).
+** Argued from the code, not yet checked
+- Output-only instances fail ~ModuleWf~ too. They fail with
+  ~TrsUndeclared~ when their state key is absent, so they can satisfy
+  neither ~UGraphSource~ disjunct.
+- A stateful instance cannot be one graph node. Its flops (key ~iid~)
+  must be a constant boundary node (~GraphChange.change_slots~), and its
+  outputs must be a compute node. Nodes and processes are paired 1:1
+  (~Forall2 … ug procs~).
+- In this fragment, assigns have one key each and ~always_ff~ nodes have
+  no deps. *Instances are the only reason the process ranking is
+  coarser than a signal ranking.*
+
+* Design
+** Fragment predicate
+~FfAssignInstModule m~ := ~FlatModule m~ and no item is ~always_comb~.
+Optionally also no declaration-assigns. Decidable and syntactic.
+
+** Instance contract (obligation on ~mtrss~)
+For each child ~mid~, the user supplies a dependency map
+~D : output -> list input~ and proves, about that child's ~mtrs_func~:
+- /locality/: output ~o~ of ~mtrs_func ins flops~ depends only on
+  ~ins~ restricted to ~D(o)~ and on ~flops~;
+- /availability/: ~o~ is produced whenever every input in ~D(o)~ is
+  present, even if other inputs are absent;
+- /keys/: outputs are unique, and the flop update has a fixed key shape.
+This contract replaces ~ProcSourceWf~ for instance processes. Assigns
+get their counterpart from expression evaluation, which is total on
+present values.
+
+Why it is needed. The theorem is false for real loops through a child.
+With ~o1 = i2~ and ~assign i2 = o1~:
+- the source fixpoint settles with ~o1~ and ~i2~ absent;
+- the standard semantics keeps their old values.
+~o1 = f(i1)~ with the same parent syntax is the good case. Only
+per-output dependency information tells the two apart. Without it,
+the safe default ~D(o) = all inputs~ is the process-level graph again.
+
+Not a new kind of hypothesis. Locality is ~UNodeUpdfConst~
+(UpdGraph.v) for an instance-output node with
+~deps = D(o) ∪ {iid}~. The existing proof already requires this of
+every compute node, and proves it from syntax for assigns.
+
+~D~ is constrained by ~mtrs_func~. The true dependencies of ~o~ must
+lie inside ~D(o)~, or locality cannot be proved. A larger set is sound,
+but too large a set brings the cycles back.
+
+** Deriving the contract from ~MTrsOf~ (later)
+The semantics already accepts partial inputs at both levels:
+- the parent skips undefined input ports
+  (~trsVModuleInsMTrsInputs~, ~~> inputs~ fallback);
+- inside the child's fixpoint, an item whose read fails contributes
+  nothing for that sweep (~ModuleBridge.flat_item_sweep~).
+~is_module_trs~ (Semantics.v:1099) only blocks this when the child's
+~from_state~ fails on partial inputs. Then ~format~ fails, and the
+result is forced to ~([], [])~. Whether it fails depends on the
+~StructuredState~ instance the user writes:
+- *The case study fails.* ~Core.v:214~ uses ~sfind~, and its ~Inputs~
+  fields are plain ~SZ~, so they cannot represent "absent".
+- *It need not fail.* An ~Inputs~ type with ~option~ fields, whose
+  ~to_state~ omits missing ports, makes ~format~ preserve partiality.
+  ~is_module_trs~ then states that the outputs are the child's
+  fixpoint on the partial inputs. No change to ~is_module_trs~ is
+  needed.
+- *A default-filling ~from_state~ gives outputs that are present but
+  wrong.* That breaks the "absent until ready" invariant of the current
+  graph proof (~UGraphSt~), but not the semantics: on an acyclic signal
+  graph, iteration from any values reaches the same fixpoint. Allowing
+  it would mean dropping that invariant.
+With ~MTrsOf c~, ~mtrs_func~ /is/ ~c~'s fixpoint semantics, so ~D~
+should be /defined/ from ~c~, not supplied:
+~D(o)~ := the inputs that reach ~o~ backwards in ~c~'s signal graph.
+Locality and availability then become lemmas:
+1. under a side condition that ~c~'s ~format~ preserves partiality;
+2. by the M3 source-side result applied to ~c~'s own fixpoint.
+With the case study's total formats, ~MTrsOf~ forces ~D(o)~ = all
+inputs: a missing input makes every output absent. This route lets
+the theorem be applied recursively to nested designs, and the
+case-study ~StructuredState~ instances would need partial variants.
+It also raises a design question for later: should the theorem
+require every ~mtrss~ entry to come from an ~MTrsOf~? Today ~mtrss~
+is an arbitrary variable.
+
+** Signal graph: nodes per signal, grouped per process
+- The graph becomes ~list (list unode)~, aligned with ~procs~. Each
+  process owns a group:
+  - assign ~x = e~: one node, ~keys=[x]~, ~deps=reads(e)~;
+  - ~always_ff~: boundary nodes for the registers it writes;
+  - instance: one boundary node ~[iid]~ plus one node per output ~o~,
+    with ~deps = D(o) ∪ {iid}~;
+  - input/clock process: boundary nodes for the inputs.
+- Every node has exactly one key, so ~RankedGraph~ on the flattened
+  graph /is/ a ranking of signals.
+- Node ~updf~ is the process output restricted to that node's key.
+- A process step fires all nodes of its group *on the same pre-state*
+  (a group step).
+
+** Where acyclicity lives
+~SignalRanked rank G~ := ~RankedGraph rank (concat G)~. Nothing else
+about acyclicity changes. The old process-level graph is the special
+case where each group is a single node.
+
+* Work plan
+Keep the existing development compiling and untouched. New material
+goes in new files under ~src/Lang/Equiv/Sig/~, reusing the old lemmas
+where they apply.
+
+** DONE M0. Record the findings as regressions
+Move ~OrigHyps.v~ and ~InstanceWf.v~ into the tree, under
+~src/Lang/Equiv/Counterexamples.v~.
+
+** DONE M1. Prototype: one feedback example, computed by hand
+Use a parent with child ~c~ (~o1 = f(i1)~, ~o2 = g(i2)~) and
+~assign i2 = o1~.
+- Show that no process ranking exists (like ~no_process_ranking~) and
+  that a signal ranking does.
+- Compute the source fixpoint with ~trsM_iff_rep~; check that it
+  terminates at the expected state.
+- Run one input slot and one clock slot of the standard semantics by
+  hand. Confirm or refute the stale-output bug with a stateful child.
+*Exit criterion:* both semantics agree on the example. If they don't,
+fix the model before continuing. Any change to ~Standard.v~ is a
+modeling decision for the user to approve.
+
+*** Results (~src/Lang/Equiv/Sig/Prototype.v~, closed under the global context)
+- Ranking: ~Feedback.no_process_ranking~ (no process ranking) and
+  ~Feedback.signal_ranking~ (a signal ranking for ~a -> u -> w -> y~).
+- Source side works. With the partial child, the fixpoint is reached
+  in two sweeps (~Feedback.source_converges~, ~source_state~). With the
+  strict child it stays at the seed (~Feedback.strict_source_stuck~).
+- Standard side fails twice:
+  - feedback: no input time slot finishes
+    (~Feedback.input_slot_diverges~);
+  - stateful child: the clock slot leaves a stale output
+    (~StaleRegister.conclusion_false~).
+- *Exit criterion not met.* Under the current ~Standard.v~ the
+  equivalence is false for the target designs. M2–M7 are blocked on
+  decision 2.
+
+** TODO M2. Group steps in the graph theory (UpdGraph, RankedGraph, SourceProgress)
+- Define ~EvalUGraphGroup~: fire every not-done node of a group on one
+  pre-state.
+- Prove that a group step is simulated by node steps, or redo
+  ~ranked_complete_done~ / ~ranked_complete_equations~ and
+  ~source_progress~ for group steps.
+- Risk: a group whose nodes depend on each other (~.i2(y)~ with
+  ~.o1(y)~ on the same instance). Simultaneous and sequential firing
+  then differ. Re-firing on change should still reach the same fixpoint,
+  but this needs proof.
+
+** TODO M3. Source side (ProcUpdGraph, StfUpdGraph, SourceShape)
+- Generalize ~UGraphSource~ to groups: the process output is the merge
+  of its group's node outputs.
+- Generalize ~TrsProcsRep_imp_EvalUGraphTrs~ (StfUpdGraph.v:519): a
+  ~trsProcs~ sweep becomes a sequence of group steps.
+- Replace ~ProcSourceWf~ with per-node availability, discharged by the
+  instance contract and by expression totality.
+
+** TODO M4. Standard side (StdUpdGraph, StdProgress, WeightedRank)
+- ~UGraphEventsStOk~ (StdUpdGraph.v:45) pairs a region slot with a group
+  instead of a node.
+- Generalize ~ExecTimeSlot_to_graph~ (StdUpdGraph.v:602) and
+  ~standard_slot_progress~. A group's cost is the maximum cost of its
+  nodes.
+
+** TODO M5. Injection and reset (ResetGraph, ResetInjection, GraphInjection, GraphStructure)
+- ~GraphChange~ acts on boundary nodes inside groups. Instance state
+  ~iid~ is an ordinary boundary node.
+- ~resetGraph~ and the injection lemmas are reused on the flattened
+  graph.
+
+** TODO M6. Module-level theorem (ModuleEquivalence, ClockSampling, UpdateCompletion, ClockEquivalence)
+- ~SigModuleWf~: ~ModuleWf~ with ~SignalRanked~, grouped
+  source/standard contracts, and the instance contract. No
+  ~ProcSourceWf~ for instances.
+- Check that ~ClockWf~ / ~ClockOutput~ still fit. Instances are clocked
+  (~trig_clk = true~), and their NBA output is ~hsingle (iid :: cpos) …~.
+- Theorem ~executable_clock_equiv_sig~: same conclusion as
+  ~executable_clock_equiv~, under ~FfAssignInstModule~, ~SigModuleWf~,
+  ~ClockWf~.
+
+** TODO M7. End-to-end example
+Instantiate M6 on the M1 example: a stateful child, cross-instance
+feedback, and no process ranking.
+
+* Decisions needed
+1. *Instance contract source.* Decided: an obligation on each child's
+   ~mtrs_func~ for now. Deriving it from ~MTrsOf~ is later work (see
+   /Deriving the contract from MTrsOf/).
+2. *Standard-model fixes (blocking).* M1 confirmed two defects in
+   ~Standard.v~. Both need a modeling change:
+   - /Change detection/: an update event wakes processes only for keys
+     whose value actually changes, as in IEEE 1800 §4.3. Without it, no
+     process-level cycle terminates.
+   - /Instance re-evaluation after its state update/: for example, an
+     instance's state update also schedules the instance itself, or the
+     instance is split into a state process and an output process.
+     Sensitivity to ~iid~ alone is not enough.
+   May we change ~Standard.v~ this way? Changing it alters the meaning
+   of the existing theorem's right-hand side, so it would be a new
+   ~Sig/~ copy of the standard model, or an edit plus re-checking the
+   old proofs.
+3. *Layout.* Decided: new ~Sig/~ files beside the old development.
+
+* Risks
+- Group steps (M2) are the main unknown. If the simulation fails, the
+  fallback is to rework ~updDone~ per key inside ~EvalUGraph~ (1.6k
+  lines).
+- The ~StateShape~ / ~module_domain~ obligations may need restating for
+  groups.
+- The size is comparable to the repair commit (~4k lines). M1 is there
+  to catch modeling problems before that work starts.

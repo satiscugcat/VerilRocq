@@ -11,3 +11,4 @@ Makefile.coq.conf
 *.lia.cache
 _opam
 builddep
+src/.nia.cache
