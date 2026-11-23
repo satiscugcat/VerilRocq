@@ -1,0 +1,97 @@
+# Where the Coq standard model diverges from real tools
+
+Two small designs on which the standard model in
+`src/Lang/Equiv/Standard.v` disagrees with simulation and synthesis.
+Each design mirrors a Coq example in `src/Lang/Equiv/Sig/Prototype.v`.
+A third design is a control: a genuine combinational loop.
+
+Run with `./run.sh`. It needs Verilator ≥ 5 and Yosys; tested with
+Verilator 5.054 and Yosys 0.66. Each design is checked three ways:
+
+1. RTL simulation (Verilator);
+2. Yosys loop check (`check`, `ltp`) on the flattened design;
+3. gate-level simulation of the Yosys netlist.
+
+## 1. Feedback through an instance (`feedback.sv`)
+
+```verilog
+module child(input logic i1, i2, output logic o1, o2);
+  assign o1 = i1;  assign o2 = i2;
+endmodule
+module feedback(input logic a, output logic y, u, w);
+  child c(.i1(a), .o1(u), .i2(w), .o2(y));
+  assign w = u;
+endmodule
+```
+
+The signal graph `a -> u -> w -> y` is acyclic. The process graph
+(instance `c` ↔ `assign`) is cyclic.
+
+- **Coq model:** no input time slot finishes, from any state, for any
+  input (`Feedback.input_slot_diverges`). Every update wakes the
+  sensitive processes even if no value changed, so `c` and `assign`
+  wake each other forever.
+- **Verilator, RTL and gates:** each input slot settles after one value
+  change per signal, with no `UNOPTFLAT` warning.
+  ```
+  t=1 a=0 u=0 w=0 y=0  value changes so far: u=0 w=0 y=0
+  t=2 a=1 u=1 w=1 y=1  value changes so far: u=1 w=1 y=1
+  t=3 a=0 u=0 w=0 y=0  value changes so far: u=2 w=2 y=2
+  PASS: every input time slot settled, y follows a
+  ```
+- **Yosys:** `Found and reported 0 problems` (no logic loop). The netlist
+  is `assign u = a; assign w = a; assign y = a;`.
+
+## 2. Stateful child with a registered output (`stale.sv`)
+
+```verilog
+module child(input logic clk, i, output logic o);
+  logic r;
+  always_ff @(posedge clk) r <= i;
+  assign o = r;
+endmodule
+module stale(input logic clk, a, output logic y);
+  child c(.clk(clk), .i(a), .o(y));
+endmodule
+```
+
+The Coq child has no `clk` port, because the model treats every
+instance as clocked.
+
+- **Coq model:** from `a=1, r=0, y=0`, a run of the input slot followed
+  by the clock slot ends with `r=1` but `y=0`
+  (`StaleRegister.input_slot`, `clock_slot`). No source state has that
+  shape, so the conclusion of `executable_clock_equiv` fails for every
+  `flops1` (`StaleRegister.conclusion_false`). The cause: at the posedge
+  the instance's outputs are discarded and only its state update is
+  scheduled. Nothing re-evaluates the instance afterwards. This is one
+  constructed run; that *every* run ends stale is not yet proved.
+- **Verilator, RTL and gates:** `y` shows the new register value right
+  after the edge.
+  ```
+  t=3 start (like st0):       a=0 y=0
+  t=4 after input slot:      a=1 y=0
+  t=5 after clock slot:      a=1 y=1
+  PASS: y shows the new register value right after the clock edge
+  ```
+- **Yosys:** no logic loop. The netlist is `always @(posedge clk) y <= a;`,
+  so `y` is the register itself.
+
+## 3. Control: a genuine loop (`loop.sv`)
+
+`assign x = a ? ~x : 1'b0;` oscillates when `a = 1`. Here the real
+tools report what the Coq model reports for design 1:
+
+```
+%Warning-UNOPTFLAT: loop.sv:2:41: Signal unoptimizable: Circular combinational logic: 'tb.dut.x'
+%Error-DIDNOTCONVERGE: Active region did not converge after '--converge-limit' of 10000 tries
+Warning: found logic loop in module loop:
+```
+
+## Summary
+
+| design   | Coq standard model       | Verilator (RTL, gates) | Yosys      |
+|----------|--------------------------|------------------------|------------|
+| feedback | never settles            | settles, `y = a`       | no loop    |
+| stale    | `y` stale after the edge | `y` = new register     | no loop    |
+| loop     | —                        | does not converge      | logic loop |
